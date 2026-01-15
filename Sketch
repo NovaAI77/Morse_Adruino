@@ -1,0 +1,239 @@
+#include <Servo.h>
+
+// ==========================
+// CONFIGURATION
+// ==========================
+
+// Morse password (edit this)
+const char* PASSWORD = "...---...";   // SOS
+
+// Pins
+const int LDR_PIN      = A0;
+const int SERVO_PIN    = 9;
+const int BUZZER_PIN   = 6;
+const int STATUS_LED   = 5;
+
+// Servo angles
+const int SERVO_LOCKED_ANGLE   = 0;   // adjust for your hardware
+const int SERVO_UNLOCKED_ANGLE = 90;  // adjust for your hardware
+
+// Timing (milliseconds)
+const unsigned long DOT_MIN      = 80;   // min duration for a dot
+const unsigned long DOT_MAX      = 300;  // max duration for a dot
+const unsigned long DASH_MIN     = 400;  // min duration for a dash
+const unsigned long DASH_MAX     = 900;  // max duration for a dash
+
+const unsigned long MSG_TIMEOUT  = 2000; // no light for this long = end of message
+const unsigned long UNLOCK_TIME  = 5000; // how long to stay unlocked
+
+// LDR threshold calibration
+const unsigned long CALIBRATION_TIME = 3000; // 3 seconds
+
+// Buffer for incoming Morse
+const int BUF_SIZE = 32;
+char inputBuffer[BUF_SIZE];
+int  bufIndex = 0;
+
+// State
+bool lightOn     = false;
+unsigned long lastTransitionTime = 0;
+unsigned long onStartTime        = 0;
+unsigned long offStartTime       = 0;
+unsigned long lastActivityTime   = 0;
+
+int lightThreshold = 600;  // will be overwritten by calibration
+
+Servo lockServo;
+
+// ==========================
+// UTILITY FUNCTIONS
+// ==========================
+
+void beep(unsigned int duration) {
+  digitalWrite(BUZZER_PIN, HIGH);
+  delay(duration);
+  digitalWrite(BUZZER_PIN, LOW);
+}
+
+void flashStatusLED(int times, int onMs, int offMs) {
+  for (int i = 0; i < times; i++) {
+    digitalWrite(STATUS_LED, HIGH);
+    delay(onMs);
+    digitalWrite(STATUS_LED, LOW);
+    delay(offMs);
+  }
+}
+
+void resetInputBuffer() {
+  bufIndex = 0;
+  inputBuffer[0] = '\0';
+}
+
+void addSymbol(char c) {
+  if (bufIndex < BUF_SIZE - 1) {
+    inputBuffer[bufIndex++] = c;
+    inputBuffer[bufIndex] = '\0';
+  } else {
+    // overflow -> treat as error, reset
+    resetInputBuffer();
+  }
+}
+
+// Simple compare function
+bool checkPassword() {
+  return strcmp(inputBuffer, PASSWORD) == 0;
+}
+
+void lockBox() {
+  lockServo.write(SERVO_LOCKED_ANGLE);
+  digitalWrite(STATUS_LED, LOW);
+}
+
+void unlockBox() {
+  lockServo.write(SERVO_UNLOCKED_ANGLE);
+  digitalWrite(STATUS_LED, HIGH);
+}
+
+// Calibrate LDR threshold based on ambient
+void calibrateLDR() {
+  Serial.println("Calibrating LDR... Don't shine the flashlight yet.");
+  unsigned long start = millis();
+  int minVal = 1023;
+  int maxVal = 0;
+
+  while (millis() - start < CALIBRATION_TIME) {
+    int v = analogRead(LDR_PIN);
+    if (v < minVal) minVal = v;
+    if (v > maxVal) maxVal = v;
+    delay(10);
+  }
+
+  // If range is too small, just set a default margin
+  if (maxVal - minVal < 50) {
+    lightThreshold = minVal + 50;
+  } else {
+    lightThreshold = (minVal + maxVal) / 2;
+  }
+
+  Serial.print("LDR min = ");
+  Serial.print(minVal);
+  Serial.print(" max = ");
+  Serial.print(maxVal);
+  Serial.print(" threshold = ");
+  Serial.println(lightThreshold);
+
+  flashStatusLED(2, 150, 150);
+  Serial.println("Calibration done. Use flashlight to input Morse.");
+}
+
+// Handle end of message (timeout)
+void handleMessageEnd() {
+  if (bufIndex == 0) {
+    // nothing entered
+    return;
+  }
+
+  Serial.print("Received Morse: ");
+  Serial.println(inputBuffer);
+
+  if (checkPassword()) {
+    Serial.println("PASSWORD CORRECT -> UNLOCK");
+    // success feedback
+    beep(200);
+    delay(100);
+    beep(200);
+    unlockBox();
+    delay(UNLOCK_TIME);
+    lockBox();
+  } else {
+    Serial.println("WRONG PASSWORD");
+    // error feedback
+    beep(500);
+    flashStatusLED(3, 100, 100);
+  }
+
+  resetInputBuffer();
+}
+
+// ==========================
+// SETUP
+// ==========================
+
+void setup() {
+  Serial.begin(9600);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(STATUS_LED, OUTPUT);
+
+  lockServo.attach(SERVO_PIN);
+  lockBox();
+
+  resetInputBuffer();
+
+  delay(500);
+  flashStatusLED(1, 200, 200);
+
+  calibrateLDR();
+
+  lastTransitionTime = millis();
+  lastActivityTime   = millis();
+}
+
+// ==========================
+// MAIN LOOP
+// ==========================
+
+void loop() {
+  unsigned long now = millis();
+  int sensorValue = analogRead(LDR_PIN);
+  bool currentLightOn = (sensorValue > lightThreshold);
+
+  // Detect transitions: OFF -> ON or ON -> OFF
+  if (currentLightOn != lightOn) {
+    lightOn = currentLightOn;
+    lastTransitionTime = now;
+
+    if (lightOn) {
+      // Light just turned ON
+      onStartTime = now;
+      // if we were OFF, track off duration
+      if (offStartTime != 0) {
+        unsigned long offDuration = now - offStartTime;
+        // If offDuration is huge, it might mark the end of a message, handled by timeout anyway
+      }
+    } else {
+      // Light just turned OFF
+      offStartTime = now;
+      unsigned long onDuration = now - onStartTime;
+      lastActivityTime = now;
+
+      // classify dot or dash
+      if (onDuration >= DOT_MIN && onDuration <= DOT_MAX) {
+        addSymbol('.');
+        Serial.print(".");
+        beep(80); // short beep for dot
+      } else if (onDuration >= DASH_MIN && onDuration <= DASH_MAX) {
+        addSymbol('-');
+        Serial.print("-");
+        beep(180); // longer beep for dash
+      } else {
+        // Invalid pulse -> treat as error, reset buffer
+        Serial.print("\nInvalid pulse: ");
+        Serial.print(onDuration);
+        Serial.println(" ms. Resetting input.");
+        beep(400);
+        resetInputBuffer();
+      }
+    }
+  }
+
+  // If we haven't seen any activity for MSG_TIMEOUT, treat as end of message
+  if (!lightOn && (now - lastActivityTime > MSG_TIMEOUT)) {
+    handleMessageEnd();
+    // Prevent re-triggering until next input
+    lastActivityTime = now + 100000; // push it far in the future until next symbol
+  }
+
+  // Small delay to avoid insane loop speed
+  delay(10);
+}
